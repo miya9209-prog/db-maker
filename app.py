@@ -3,6 +3,8 @@ import re
 import json
 import time
 import html
+import base64
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 
 import pandas as pd
@@ -17,7 +19,7 @@ except Exception:
 
 st.set_page_config(page_title="미샵 DB 생성기", layout="wide")
 
-BASE_URL = "https://www.misharp.co.kr"
+BASE_URL = "https://misharp.co.kr"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
 BASE_COLUMNS = [
     "product_no", "product_url", "product_name", "category", "sub_category", "price", "fabric",
@@ -32,11 +34,184 @@ MEASUREMENT_COLUMNS = [
 DB_COLUMNS = BASE_COLUMNS + MEASUREMENT_COLUMNS
 
 EXCLUDED_URL_KEYWORDS = [
-    "cate_no=", "/product/list", "/category/", "/board/", "/article/", "/member/",
+    "/product/list", "/category/", "/board/", "/article/", "/member/",
     "/order/", "/myshop/", "/exec/front/newcoupon", "/search/", "/product/recent_view_product",
 ]
 
-OPENAI_API_KEY = st.secrets.get("OPENAI_API_KEY", os.getenv("OPENAI_API_KEY", ""))
+def setting(name: str, default: str = "", section: str = "cafe24") -> str:
+    """Read environment or Streamlit secrets without printing credentials."""
+    value = os.getenv(name, "")
+    if value:
+        return value.strip()
+    try:
+        value = st.secrets.get(name, "")
+        if not value and name.startswith("CAFE24_"):
+            value = st.secrets.get(section, {}).get(name[7:].lower(), "")
+        return str(value or default).strip()
+    except Exception:
+        return default
+
+
+OPENAI_API_KEY = setting("OPENAI_API_KEY")
+CAFE24_MALL_ID = setting("CAFE24_MALL_ID", "miyawa")
+CAFE24_CONFIGURED_ID = setting("CAFE24_CLIENT_ID")
+CAFE24_CLIENT_ID = CAFE24_CONFIGURED_ID or str(st.session_state.get("cafe24_test_client_id", "")).strip()
+CAFE24_FRONT_API_KEY = setting("CAFE24_FRONT_API_KEY") or str(st.session_state.get("cafe24_test_front_key", "")).strip()
+# Optional, read-only admin token. Never refresh another application's OAuth token.
+CAFE24_ACCESS_TOKEN = setting("CAFE24_ACCESS_TOKEN")
+CAFE24_API_VERSION = setting("CAFE24_API_VERSION")
+CAFE24_MODE = "front" if CAFE24_CLIENT_ID else ("admin" if CAFE24_ACCESS_TOKEN else "")
+
+
+class CollectionError(RuntimeError):
+    pass
+
+
+def cafe24_api_get(path: str, params: dict) -> dict:
+    if not CAFE24_MODE:
+        raise CollectionError("카페24 API 인증정보가 설정되지 않았습니다.")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", CAFE24_MALL_ID):
+        raise CollectionError("카페24 몰 ID 설정을 확인하세요.")
+    api_url = f"https://{CAFE24_MALL_ID}.cafe24api.com/api/v2"
+    headers = {"Accept": "application/json"}
+    if CAFE24_MODE == "front":
+        headers["X-Cafe24-Client-Id"] = CAFE24_CLIENT_ID
+        if CAFE24_FRONT_API_KEY:
+            raw = f"{CAFE24_CLIENT_ID}:{CAFE24_FRONT_API_KEY}".encode("utf-8")
+            headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
+    else:
+        api_url += "/admin"
+        headers["Authorization"] = f"Bearer {CAFE24_ACCESS_TOKEN}"
+    if CAFE24_API_VERSION:
+        headers["X-Cafe24-Api-Version"] = CAFE24_API_VERSION
+
+    for attempt in range(3):
+        try:
+            response = requests.get(api_url + path, params={"shop_no": 1, **params},
+                                    headers=headers, timeout=(10, 30), allow_redirects=False)
+        except requests.RequestException:
+            raise CollectionError("카페24 API 연결 실패: 네트워크 또는 서버 상태를 확인하세요.") from None
+        if response.status_code == 429 and attempt < 2:
+            try:
+                wait = float(response.headers.get("Retry-After", 2 ** (attempt + 1)))
+            except (ValueError, TypeError):
+                wait = 2 ** (attempt + 1)
+            time.sleep(max(1, min(wait, 30)))
+            continue
+        if response.status_code == 401:
+            raise CollectionError("카페24 API 인증 실패(401): Client ID / Front API Key 또는 Access Token을 확인하세요.")
+        if response.status_code == 403:
+            raise CollectionError("카페24 API 권한 부족(403): 상품 읽기 권한(mall.read_product)을 확인하세요.")
+        if response.status_code == 429:
+            raise CollectionError("카페24 API 호출 제한(429): 잠시 후 요청 간 딜레이를 늘려 다시 실행하세요.")
+        if not response.ok or response.is_redirect:
+            raise CollectionError(f"카페24 API 응답 오류(HTTP {response.status_code}).")
+        try:
+            data = response.json()
+        except ValueError:
+            raise CollectionError("카페24 API에서 JSON이 아닌 응답을 받았습니다.") from None
+        if not isinstance(data, dict) or "error" in data:
+            raise CollectionError("카페24 API에서 정상 상품 데이터가 아닌 응답을 받았습니다.")
+        return data
+    raise CollectionError("카페24 API 호출 실패.")
+
+
+def api_price(product: dict) -> str:
+    # Discount price can be an object on some Cafe24 API versions.
+    discount = product.get("discount_price")
+    if isinstance(discount, dict):
+        discount = discount.get("price") or discount.get("discount_price")
+    for v in (discount, product.get("price")):
+        try:
+            num = Decimal(str(v).replace(",", ""))
+            if num.is_finite() and num > 0:
+                return format(num.normalize(), "f")
+        except (InvalidOperation, ValueError, TypeError):
+            pass
+    return ""
+
+
+def api_category_cards(category_url: str, max_products: int, delay_sec: float):
+    cate = extract_cate_no(category_url)
+    if not cate:
+        # Cafe24 SEO category URLs end in the numeric category id.
+        match = re.search(r"/category/[^/]+/(\d+)(?:/|$)", urlparse(category_url).path)
+        cate = match.group(1) if match else ""
+    if not cate:
+        raise CollectionError("카테고리 번호를 확인할 수 없습니다.")
+    path = f"/categories/{cate}/products"
+    cards, seen = [], set()
+    if CAFE24_MODE == "admin":
+        # Admin category relation supports limit but does not require pagination.
+        page = cafe24_api_get(path, {"display_group": 1, "limit": max_products}).get("products")
+        if not isinstance(page, list):
+            raise CollectionError("카페24 API 카테고리 응답에 상품 목록이 없습니다.")
+        pages = [page]
+    else:
+        def iter_pages():
+            offset = 0
+            while len(cards) < max_products and offset <= 8000:
+                limit = min(100, max_products - len(cards))
+                batch = cafe24_api_get(path, {"display_group": 1, "limit": limit, "offset": offset}).get("products")
+                if not isinstance(batch, list):
+                    raise CollectionError("카페24 API 카테고리 응답에 상품 목록이 없습니다.")
+                if not batch:
+                    break
+                previous = len(seen)
+                yield batch
+                if len(batch) < limit:
+                    break
+                if len(seen) == previous:
+                    raise CollectionError("카페24 API 페이지가 반복되어 추가 수집을 중단했습니다.")
+                offset += len(batch)
+                if len(cards) < max_products:
+                    time.sleep(max(delay_sec, 0.2))
+        pages = iter_pages()
+
+    for batch in pages:
+        for product in batch:
+            if not isinstance(product, dict):
+                continue
+            pno = str(product.get("product_no", ""))
+            if not pno.isdigit() or pno in seen:
+                continue
+            seen.add(pno)
+            if product.get("display") == "F" or product.get("not_for_sale") == "T":
+                continue
+            cards.append({
+                "product_no": pno,
+                "product_url": f"{BASE_URL}/product/detail.html?product_no={pno}",
+                "card_name": clean_text(product.get("product_name", "")),
+                "card_price": api_price(product),
+                "card_summary": clean_text(product.get("summary_description", "")),
+            })
+            if len(cards) >= max_products:
+                break
+        if len(cards) >= max_products:
+            break
+
+    # Count is informational; a successful list must not be discarded if count fails.
+    total = None
+    try:
+        count = cafe24_api_get(path + "/count", {"display_group": 1}).get("count")
+        if isinstance(count, int):
+            total = count
+    except CollectionError:
+        pass
+    return cards, total
+
+
+def api_product(product_no: str) -> dict:
+    data = cafe24_api_get(f"/products/{product_no}", {"embed": "options,discountprice"})
+    product = data.get("product")
+    if not isinstance(product, dict) or str(product.get("product_no", "")) != str(product_no):
+        raise CollectionError("카페24 API에서 해당 상품 상세 정보를 확인하지 못했습니다.")
+    if product.get("display") == "F":
+        raise CollectionError("쇼핑몰에 진열되지 않은 상품입니다.")
+    if not clean_text(product.get("product_name", "")):
+        raise CollectionError("상품명이 없는 API 응답입니다.")
+    return product
+
 
 
 def get_client():
@@ -112,9 +287,19 @@ def build_page_url(category_url: str, page: int) -> str:
 
 def fetch_html(url: str) -> str:
     headers = {"User-Agent": USER_AGENT, "Referer": BASE_URL}
-    r = requests.get(url, headers=headers, timeout=25)
-    r.raise_for_status()
-    return r.text
+    try:
+        r = requests.get(url, headers=headers, timeout=25)
+    except requests.RequestException:
+        raise CollectionError("쇼핑몰 HTML 연결 실패. 카페24 API 연동을 확인하세요.") from None
+    if r.status_code in (401, 403, 429) or urlparse(r.url).hostname not in {"misharp.co.kr", "www.misharp.co.kr"}:
+        raise CollectionError("카페24 보안 인증이 자동 수집을 차단했습니다. 공식 카페24 API를 설정해야 합니다.")
+    if not r.ok:
+        raise CollectionError(f"쇼핑몰 HTML 요청 실패(HTTP {r.status_code}).")
+    r.encoding = r.apparent_encoding or r.encoding or "utf-8"
+    body = r.text
+    if not body or re.search(r"veritas-hub\.cafe24\.com|validating browser|access denied|접근이 제한되었습니다", body, re.I):
+        raise CollectionError("카페24 보안 인증 응답을 받았습니다. 공식 카페24 API를 설정해야 합니다.")
+    return body
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -133,9 +318,11 @@ def extract_total_count(html_text: str) -> int | None:
 def parse_product_cards_from_category_html(category_url: str, html_text: str) -> list[dict]:
     soup = BeautifulSoup(html_text, "html.parser")
     records = []
-    candidates = soup.select("li[id^='anchorBoxId_']")
+    # Prefer the normal product list, not the repeated BEST/recommended carousel.
+    candidates = soup.select(".xans-product-listnormal li[id^='anchorBoxId_']")
     if not candidates:
-        candidates = soup.select("ul.prdList > li, .xans-product-listnormal li, .prdList li")
+        candidates = soup.select("li[id^='anchorBoxId_'], ul.prdList > li")
+
 
     for li in candidates:
         li_html = str(li)
@@ -168,8 +355,11 @@ def parse_product_cards_from_category_html(category_url: str, html_text: str) ->
 
         text = clean_text(li.get_text(" ", strip=True))
         name = ""
+        name_node = li.select_one(".description .name, .name01, .description .name a")
+        if name_node:
+            name = re.sub(r"^상품명\s*[:：]?\s*", "", clean_text(name_node.get_text(" ", strip=True)))
         m = re.search(r"상품명\s*[:：]\s*(.*?)(?:상품 요약설명|판매가|할인판매가|$)", text)
-        if m:
+        if not name and m:
             name = clean_text(m.group(1))
         if not name:
             texts = [clean_text(a.get_text(" ", strip=True)) for a in li.select("a")]
@@ -216,6 +406,8 @@ def parse_product_cards_from_category_html(category_url: str, html_text: str) ->
 
 
 def collect_product_cards_from_category(category_url: str, max_products: int = 500, delay_sec: float = 0.2) -> tuple[list[dict], int | None]:
+    if CAFE24_MODE:
+        return api_category_cards(category_url, max_products, delay_sec)
     first_html = fetch_html_cached(category_url)
     total_count = extract_total_count(first_html)
     all_cards = []
@@ -228,10 +420,12 @@ def collect_product_cards_from_category(category_url: str, max_products: int = 5
         page_url = category_url if page == 1 else build_page_url(category_url, page)
         try:
             html_text = first_html if page == 1 else fetch_html(page_url)
-        except Exception:
-            break
+        except CollectionError as exc:
+            raise CollectionError(f"카테고리 {page}페이지 수집 실패: {exc}") from None
 
         cards = parse_product_cards_from_category_html(category_url, html_text)
+        if page == 1 and not cards and total_count != 0:
+            raise CollectionError("상품 목록 HTML을 확인했지만 상품 카드를 찾지 못했습니다. 카페24 API 연동 또는 쇼핑몰 구조를 확인하세요.")
         newly_added = 0
         for c in cards:
             pno = c["product_no"]
@@ -638,7 +832,7 @@ def parse_measurement_tables(soup: BeautifulSoup) -> dict:
                 local_hits = 0
                 for h, v in zip(headers, values):
                     key = _normalize_measure_header(h)
-                    if key:
+                    if key and _extract_number(v):
                         _apply_measure_value(payload, key, v)
                         raw_pairs.append({clean_text(h): _extract_number(v)})
                         local_hits += 1
@@ -649,7 +843,7 @@ def parse_measurement_tables(soup: BeautifulSoup) -> dict:
         for row in rows:
             if len(row) >= 2:
                 key = _normalize_measure_header(row[0])
-                if key:
+                if key and _extract_number(row[1]):
                     _apply_measure_value(payload, key, row[1])
                     raw_pairs.append({clean_text(row[0]): _extract_number(row[1])})
                     found = True
@@ -715,7 +909,25 @@ def parse_measurements_from_text(full_text: str) -> dict:
 
 
 def parse_detail_page(url: str, fallback_name: str = "", fallback_price: str = "", fallback_summary: str = "") -> dict:
-    html_text = fetch_html_cached(url)
+    product = api_product(extract_product_no(url)) if CAFE24_MODE else None
+    if product is not None:
+        # Feed actual API-supplied HTML and text to the original extraction pipeline.
+        # Avoid parsing the surrounding navigation, reviews and recommended products.
+        name = clean_text(product.get("product_name", ""))
+        descriptions = [str(product.get(k) or "") for k in
+                        ("summary_description", "simple_description", "description")]
+        if not clean_text(descriptions[-1]):
+            descriptions.append(str(product.get("mobile_description") or ""))
+        options = product.get("options") or ""
+        if options:
+            descriptions.append("사이즈 / 옵션 " + html.escape(json.dumps(options, ensure_ascii=False)))
+        html_text = ("<div class='headingArea'><h2>" + html.escape(name) + "</h2></div>"
+                     "<div id='prdDetail'>" + "\n".join(descriptions) + "</div>")
+        fallback_name = name
+        fallback_price = api_price(product) or fallback_price
+        fallback_summary = clean_text(product.get("summary_description", "")) or fallback_summary
+    else:
+        html_text = fetch_html_cached(url)
     soup = BeautifulSoup(html_text, "html.parser")
     full_text = extract_detail_text_blocks(soup)
 
@@ -730,6 +942,8 @@ def parse_detail_page(url: str, fallback_name: str = "", fallback_price: str = "
         if meta:
             name = clean_text(meta.get("content", ""))
     name = normalize_name(name)
+    if not name or len(name) < 2:
+        raise CollectionError("상품 상세 페이지에서 유효한 상품명을 찾지 못했습니다.")
 
     price = fallback_price
     if not price:
@@ -825,7 +1039,8 @@ def normalize_with_openai(row: dict) -> dict:
         data = json.loads(m.group(0))
         out = row.copy()
         for col in normalize_cols:
-            out[col] = clean_text(data.get(col, row.get(col, "")))
+            if col not in {"product_no", "product_url", "product_name", "price"}:
+                out[col] = clean_text(data.get(col, row.get(col, "")))
         return out
     except Exception:
         return row
@@ -855,15 +1070,23 @@ def analyze_urls(input_text: str, use_openai: bool, delay_sec: float, max_produc
 
     for url in urls:
         if is_category_url(url):
-            cards, total_count = collect_product_cards_from_category(url, max_products=max_products, delay_sec=delay_sec)
-            for c in cards:
-                product_targets.append(c)
-            audit.append({
-                "input_url": url,
-                "type": "category",
-                "detected_total": total_count or "",
-                "collected_products": len(cards),
-            })
+            try:
+                cards, total_count = collect_product_cards_from_category(url, max_products=max_products, delay_sec=delay_sec)
+                product_targets.extend(cards)
+                audit.append({
+                    "input_url": url, "type": "category",
+                    "detected_total": total_count if total_count is not None else "",
+                    "collected_products": len(cards),
+                    "status": "ok" if cards or total_count == 0 else "empty",
+                    "message": "" if cards else "수집된 상품이 없습니다.",
+                })
+            except Exception as exc:
+                audit.append({"input_url": url, "type": "category_error",
+                              "detected_total": "", "collected_products": 0,
+                              "status": "error", "message": str(exc)})
+                st.error(f"카테고리 수집 실패: {exc}")
+                if isinstance(exc, CollectionError) and ("인증" in str(exc) or "권한" in str(exc) or "호출 제한" in str(exc)):
+                    break
         elif is_product_url(url):
             purl = normalize_product_url(url)
             product_targets.append({
@@ -877,8 +1100,12 @@ def analyze_urls(input_text: str, use_openai: bool, delay_sec: float, max_produc
                 "input_url": url,
                 "type": "product",
                 "detected_total": "",
-                "collected_products": 1,
+                "collected_products": 1, "status": "queued", "message": "",
             })
+        else:
+            audit.append({"input_url": url, "type": "invalid_url",
+                          "detected_total": "", "collected_products": 0,
+                          "status": "error", "message": "지원하지 않는 미샵 상품/카테고리 URL입니다."})
 
     dedup_targets = []
     seen = set()
@@ -910,14 +1137,22 @@ def analyze_urls(input_text: str, use_openai: bool, delay_sec: float, max_produc
                 "input_url": t.get("product_url", ""),
                 "type": "detail_error",
                 "detected_total": "",
-                "collected_products": str(e),
+                "collected_products": 0, "status": "error", "message": str(e),
             })
+            if isinstance(e, CollectionError) and ("인증" in str(e) or "권한" in str(e) or "호출 제한" in str(e)):
+                break
         prog.progress(i / max(total, 1))
         if delay_sec > 0:
             time.sleep(delay_sec)
 
-    status.success(f"완료: {len(rows)}개 상품 DB 생성")
     df = build_dataframe(rows)
+    errors = sum(a.get("status") == "error" for a in audit)
+    if df.empty:
+        status.error("DB가 생성되지 않았습니다. 수집 감사 로그에서 실패 원인을 확인하세요.")
+    elif errors or len(df) != total:
+        status.warning(f"일부 완료: {len(df)}개 DB 생성 / 대상 {total}개 / 오류 {errors}건")
+    else:
+        status.success(f"완료: {len(df)}개 상품 DB 생성")
     return df, audit
 
 
@@ -926,6 +1161,16 @@ st.caption("상품 URL 또는 카테고리 URL을 넣으면 미야언니용 DB C
 
 with st.sidebar:
     st.subheader("설정")
+    if CAFE24_MODE:
+        st.caption("상품 수집: 카페24 공식 API 연결 정보 설정됨")
+    else:
+        st.warning("카페24 API 미설정 · 쇼핑몰 보안 인증 시 수집이 제한됩니다.")
+    if not CAFE24_CONFIGURED_ID and not CAFE24_ACCESS_TOKEN:
+        with st.expander("카페24 API 설정 안내", expanded=not bool(CAFE24_MODE)):
+            st.text_input("카페24 Client ID (현재 세션 테스트)", type="password", key="cafe24_test_client_id")
+            st.text_input("Front API Key (선택)", type="password", key="cafe24_test_front_key")
+            st.caption("영구 설정은 Streamlit 앱 Secrets에 등록하세요. 인증정보는 GitHub에 저장하지 않습니다.")
+            st.code('[cafe24]\nmall_id = "miyawa"\nclient_id = "기존 앱 Client ID"\nfront_api_key = "Front API Key"', language="toml")
     use_openai = st.toggle("OpenAI로 속성 정규화", value=False)
     max_products = st.number_input("카테고리 최대 수집 상품 수", min_value=1, max_value=2000, value=500, step=50)
     delay_sec = st.slider("요청 간 딜레이(초)", min_value=0.0, max_value=2.0, value=0.2, step=0.1)
@@ -958,9 +1203,15 @@ if preview_only and input_text.strip():
                         "product_name": c["card_name"],
                         "product_url": c["product_url"],
                     })
-                st.info(f"카테고리 예상 TOTAL: {total_count or '미확인'} / 실제 수집: {len(cards)}")
+                summary = f"카테고리 예상 TOTAL: {total_count if total_count is not None else '미확인'} / 실제 수집: {len(cards)}"
+                if cards or total_count == 0:
+                    st.info(summary)
+                else:
+                    st.warning(summary)
             except Exception as e:
                 st.error(f"미리보기 오류: {e}")
+                if isinstance(e, CollectionError) and ("인증" in str(e) or "권한" in str(e) or "호출 제한" in str(e)):
+                    break
         elif is_product_url(u):
             preview_rows.append({
                 "product_no": extract_product_no(u),
@@ -973,17 +1224,20 @@ if preview_only and input_text.strip():
 if run and input_text.strip():
     try:
         df, audit = analyze_urls(input_text, use_openai, delay_sec, max_products)
-        st.success(f"최종 DB 행 수: {len(df)}")
-        st.dataframe(df, use_container_width=True)
-
-        csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            "미야언니 DB CSV 다운로드",
-            data=csv_bytes,
-            file_name="misharp_miya_db.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
+        if df.empty:
+            st.error("최종 DB 행 수: 0 · 빈 DB는 다운로드하지 않습니다.")
+        else:
+            st.success(f"최종 DB 행 수: {len(df)}")
+            st.dataframe(df, use_container_width=True)
+            csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                "미야언니 DB CSV 다운로드",
+                data=csv_bytes,
+                file_name="misharp_miya_db.csv",
+                mime="text/csv",
+                use_container_width=True,
+                on_click="ignore",
+            )
 
         audit_df = pd.DataFrame(audit)
         if not audit_df.empty:
@@ -995,6 +1249,7 @@ if run and input_text.strip():
                 file_name="misharp_miya_db_audit.csv",
                 mime="text/csv",
                 use_container_width=True,
+                on_click="ignore",
             )
     except Exception as e:
         st.error(f"오류: {e}")
