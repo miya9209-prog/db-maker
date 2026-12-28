@@ -4,6 +4,8 @@ import json
 import time
 import html
 import base64
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 
@@ -67,6 +69,22 @@ class CollectionError(RuntimeError):
     pass
 
 
+def fatal_collection_error(exc):
+    return isinstance(exc, CollectionError) and any(
+        key in str(exc) for key in ("인증", "권한", "호출 제한", "연결 실패", "응답 지연")
+    )
+
+
+_http_local = threading.local()
+
+
+def api_http():
+    # A connection pool per thread avoids a new TLS handshake for every product.
+    if not hasattr(_http_local, "session"):
+        _http_local.session = requests.Session()
+    return _http_local.session
+
+
 def cafe24_api_get(path: str, params: dict) -> dict:
     if not CAFE24_MODE:
         raise CollectionError("카페24 API 인증정보가 설정되지 않았습니다.")
@@ -87,8 +105,8 @@ def cafe24_api_get(path: str, params: dict) -> dict:
 
     for attempt in range(3):
         try:
-            response = requests.get(api_url + path, params={"shop_no": 1, **params},
-                                    headers=headers, timeout=(10, 30), allow_redirects=False)
+            response = api_http().get(api_url + path, params={"shop_no": 1, **params},
+                                    headers=headers, timeout=(5, 15), allow_redirects=False)
         except requests.RequestException:
             raise CollectionError("카페24 API 연결 실패: 네트워크 또는 서버 상태를 확인하세요.") from None
         if response.status_code == 429 and attempt < 2:
@@ -96,7 +114,9 @@ def cafe24_api_get(path: str, params: dict) -> dict:
                 wait = float(response.headers.get("Retry-After", 2 ** (attempt + 1)))
             except (ValueError, TypeError):
                 wait = 2 ** (attempt + 1)
-            time.sleep(max(1, min(wait, 30)))
+            if wait > 20:
+                raise CollectionError("카페24 API 호출 제한(429): 서버가 긴 대기를 요청했습니다. 잠시 후 이어서 수집하세요.")
+            time.sleep(max(1, wait))
             continue
         if response.status_code == 401:
             raise CollectionError("카페24 API 인증 실패(401): Client ID / Front API Key 또는 Access Token을 확인하세요.")
@@ -104,6 +124,9 @@ def cafe24_api_get(path: str, params: dict) -> dict:
             raise CollectionError("카페24 API 권한 부족(403): 상품 읽기 권한(mall.read_product)을 확인하세요.")
         if response.status_code == 429:
             raise CollectionError("카페24 API 호출 제한(429): 잠시 후 요청 간 딜레이를 늘려 다시 실행하세요.")
+        if response.status_code >= 500 and attempt == 0:
+            time.sleep(1)
+            continue
         if not response.ok or response.is_redirect:
             raise CollectionError(f"카페24 API 응답 오류(HTTP {response.status_code}).")
         try:
@@ -131,7 +154,7 @@ def api_price(product: dict) -> str:
     return ""
 
 
-def api_category_cards(category_url: str, max_products: int, delay_sec: float):
+def api_category_cards(category_url: str, max_products: int, delay_sec: float, progress=None):
     cate = extract_cate_no(category_url)
     if not cate:
         # Cafe24 SEO category URLs end in the numeric category id.
@@ -140,10 +163,15 @@ def api_category_cards(category_url: str, max_products: int, delay_sec: float):
     if not cate:
         raise CollectionError("카테고리 번호를 확인할 수 없습니다.")
     path = f"/categories/{cate}/products"
+    query = parse_qs(urlparse(category_url).query)
+    group = query.get("display_group", ["1"])[0]
+    group = int(group) if group in {"1", "2", "3"} else 1
     cards, seen = [], set()
+    if progress:
+        progress(f"카테고리 {cate} · 상품 목록 요청 중…")
     if CAFE24_MODE == "admin":
         # Admin category relation supports limit but does not require pagination.
-        page = cafe24_api_get(path, {"display_group": 1, "limit": max_products}).get("products")
+        page = cafe24_api_get(path, {"display_group": group, "limit": max_products}).get("products")
         if not isinstance(page, list):
             raise CollectionError("카페24 API 카테고리 응답에 상품 목록이 없습니다.")
         pages = [page]
@@ -152,48 +180,59 @@ def api_category_cards(category_url: str, max_products: int, delay_sec: float):
             offset = 0
             while len(cards) < max_products and offset <= 8000:
                 limit = min(100, max_products - len(cards))
-                batch = cafe24_api_get(path, {"display_group": 1, "limit": limit, "offset": offset}).get("products")
+                if progress:
+                    progress(f"카테고리 {cate} · 목록 {len(cards)}개 확인, 다음 페이지 요청 중…")
+                batch = cafe24_api_get(path, {"display_group": group, "limit": limit, "offset": offset}).get("products")
                 if not isinstance(batch, list):
                     raise CollectionError("카페24 API 카테고리 응답에 상품 목록이 없습니다.")
                 if not batch:
                     break
                 previous = len(seen)
                 yield batch
-                if len(batch) < limit:
-                    break
                 if len(seen) == previous:
                     raise CollectionError("카페24 API 페이지가 반복되어 추가 수집을 중단했습니다.")
+                if len(batch) < limit:
+                    break
                 offset += len(batch)
                 if len(cards) < max_products:
                     time.sleep(max(delay_sec, 0.2))
         pages = iter_pages()
 
-    for batch in pages:
-        for product in batch:
-            if not isinstance(product, dict):
-                continue
-            pno = str(product.get("product_no", ""))
-            if not pno.isdigit() or pno in seen:
-                continue
-            seen.add(pno)
-            if product.get("display") == "F" or product.get("not_for_sale") == "T":
-                continue
-            cards.append({
-                "product_no": pno,
-                "product_url": f"{BASE_URL}/product/detail.html?product_no={pno}",
-                "card_name": clean_text(product.get("product_name", "")),
-                "card_price": api_price(product),
-                "card_summary": clean_text(product.get("summary_description", "")),
-            })
+    try:
+        for batch in pages:
+            for product in batch:
+                if not isinstance(product, dict):
+                    continue
+                pno = str(product.get("product_no", ""))
+                if not pno.isdigit() or pno in seen:
+                    continue
+                seen.add(pno)
+                if product.get("display") == "F" or product.get("not_for_sale") == "T":
+                    continue
+                cards.append({
+                    "product_no": pno,
+                    "product_url": f"{BASE_URL}/product/detail.html?product_no={pno}",
+                    "card_name": clean_text(product.get("product_name", "")),
+                    "card_price": api_price(product),
+                    "card_summary": clean_text(product.get("summary_description", "")),
+                })
+                if len(cards) >= max_products:
+                    break
             if len(cards) >= max_products:
                 break
-        if len(cards) >= max_products:
-            break
+
+    except CollectionError as exc:
+        exc.partial_cards = cards
+        raise
 
     # Count is informational; a successful list must not be discarded if count fails.
-    total = None
+    total = len(cards) if cards and len(cards) < max_products and len(cards) == len(seen) else None
     try:
-        count = cafe24_api_get(path + "/count", {"display_group": 1}).get("count")
+        if total is not None:
+            return cards, total
+        if progress:
+            progress(f"카테고리 {cate} · {len(cards)}개 확보, 전체 상품 수 확인 중…")
+        count = cafe24_api_get(path + "/count", {"display_group": group}).get("count")
         if isinstance(count, int):
             total = count
     except CollectionError:
@@ -201,9 +240,7 @@ def api_category_cards(category_url: str, max_products: int, delay_sec: float):
     return cards, total
 
 
-def api_product(product_no: str) -> dict:
-    data = cafe24_api_get(f"/products/{product_no}", {"embed": "options,discountprice"})
-    product = data.get("product")
+def validate_api_product(product, product_no):
     if not isinstance(product, dict) or str(product.get("product_no", "")) != str(product_no):
         raise CollectionError("카페24 API에서 해당 상품 상세 정보를 확인하지 못했습니다.")
     if product.get("display") == "F":
@@ -213,10 +250,44 @@ def api_product(product_no: str) -> dict:
     return product
 
 
+def api_product(product_no: str) -> dict:
+    data = cafe24_api_get(f"/products/{product_no}", {"embed": "options,discountprice"})
+    return validate_api_product(data.get("product"), product_no)
+
+
+def api_product_batch(product_nos):
+    """Use the official product list filter, retaining only requested IDs."""
+    wanted = set(map(str, product_nos))
+    data = cafe24_api_get("/products", {
+        "product_no": ",".join(map(str, product_nos)),
+        "limit": len(product_nos),
+        "embed": "options,discountprice",
+    })
+    products = data.get("products")
+    if not isinstance(products, list):
+        raise CollectionError("카페24 묶음 조회에 상품 목록이 없습니다.")
+    found = {}
+    for item in products:
+        if not isinstance(item, dict):
+            continue
+        pno = str(item.get("product_no", ""))
+        if pno not in wanted:
+            continue
+        # Do not treat a thin product card as the full detailed record.
+        if not any(item.get(k) for k in ("description", "mobile_description")):
+            continue
+        if "options" not in item and item.get("has_option") not in ("F", False):
+            continue
+        try:
+            found[pno] = validate_api_product(item, pno)
+        except CollectionError:
+            continue
+    return found
+
 
 def get_client():
     if OPENAI_API_KEY and OpenAI is not None:
-        return OpenAI(api_key=OPENAI_API_KEY)
+        return OpenAI(api_key=OPENAI_API_KEY, timeout=15, max_retries=0)
     return None
 
 
@@ -248,13 +319,12 @@ def to_abs_url(url: str) -> str:
 def extract_product_no(url: str) -> str:
     if not url:
         return ""
-    m = re.search(r"product_no=(\d+)", url)
-    if m:
-        return m.group(1)
-    m = re.search(r"/product/[^\s\"'>]+/(\d+)(?:/|\?|$)", url)
-    if m:
-        return m.group(1)
-    return ""
+    parsed = urlparse(url)
+    pno = parse_qs(parsed.query).get("product_no", [""])[0]
+    if pno.isdigit():
+        return pno
+    match = re.search(r"^/product/[^/]+/(\d+)(?:/|$)", parsed.path)
+    return match.group(1) if match else ""
 
 
 def normalize_product_url(url: str) -> str:
@@ -263,18 +333,39 @@ def normalize_product_url(url: str) -> str:
 
 
 def extract_cate_no(url: str) -> str:
-    m = re.search(r"cate_no=(\d+)", url or "")
-    return m.group(1) if m else ""
+    if str(url).strip().isdigit():
+        return str(url).strip()
+    parsed = urlparse(url or "")
+    cate = parse_qs(parsed.query).get("cate_no", [""])[0]
+    if cate.isdigit():
+        return cate
+    match = re.search(r"^/category/[^/]+/(\d+)(?:/|$)", parsed.path)
+    return match.group(1) if match else ""
+
+
+def shop_url(url):
+    url = clean_text(url)
+    if url.isdigit():
+        return f"{BASE_URL}/product/list.html?cate_no={url}"
+    if url.startswith("/"):
+        url = urljoin(BASE_URL, url)
+    elif url.startswith(("misharp.co.kr/", "www.misharp.co.kr/")):
+        url = "https://" + url
+    return url
+
+
+def is_shop_url(url):
+    parsed = urlparse(url)
+    return parsed.scheme in {"https", "http"} and parsed.hostname in {"misharp.co.kr", "www.misharp.co.kr"} and not parsed.username
 
 
 def is_product_url(url: str) -> bool:
-    url = (url or "").lower()
-    return bool(extract_product_no(url)) and "/product/list" not in url and "/category/" not in url
+    return is_shop_url(url) and bool(extract_product_no(url)) and urlparse(url).path.startswith("/product/") and not urlparse(url).path.startswith("/product/list")
 
 
 def is_category_url(url: str) -> bool:
-    url = (url or "").lower()
-    return ((("/product/list.html" in url and "cate_no=" in url) or "/category/" in url) and not is_product_url(url))
+    path = urlparse(url).path
+    return is_shop_url(url) and bool(extract_cate_no(url)) and (path.startswith("/product/list") or path.startswith("/category/"))
 
 
 def build_page_url(category_url: str, page: int) -> str:
@@ -405,9 +496,11 @@ def parse_product_cards_from_category_html(category_url: str, html_text: str) ->
     return cleaned
 
 
-def collect_product_cards_from_category(category_url: str, max_products: int = 500, delay_sec: float = 0.2) -> tuple[list[dict], int | None]:
+def collect_product_cards_from_category(category_url: str, max_products: int = 500, delay_sec: float = 0.2, progress=None) -> tuple[list[dict], int | None]:
     if CAFE24_MODE:
-        return api_category_cards(category_url, max_products, delay_sec)
+        return api_category_cards(category_url, max_products, delay_sec, progress)
+    if progress:
+        progress("쇼핑몰 카테고리 목록 요청 중…")
     first_html = fetch_html_cached(category_url)
     total_count = extract_total_count(first_html)
     all_cards = []
@@ -417,11 +510,15 @@ def collect_product_cards_from_category(category_url: str, max_products: int = 5
     max_pages = 50
 
     while page <= max_pages:
+        if progress:
+            progress(f"카테고리 {page}페이지 · {len(all_cards)}개 확인 중…")
         page_url = category_url if page == 1 else build_page_url(category_url, page)
         try:
             html_text = first_html if page == 1 else fetch_html(page_url)
         except CollectionError as exc:
-            raise CollectionError(f"카테고리 {page}페이지 수집 실패: {exc}") from None
+            error = CollectionError(f"카테고리 {page}페이지 수집 실패: {exc}")
+            error.partial_cards = all_cards
+            raise error from None
 
         cards = parse_product_cards_from_category_html(category_url, html_text)
         if page == 1 and not cards and total_count != 0:
@@ -908,8 +1005,8 @@ def parse_measurements_from_text(full_text: str) -> dict:
     return payload
 
 
-def parse_detail_page(url: str, fallback_name: str = "", fallback_price: str = "", fallback_summary: str = "") -> dict:
-    product = api_product(extract_product_no(url)) if CAFE24_MODE else None
+def parse_detail_page(url: str, fallback_name: str = "", fallback_price: str = "", fallback_summary: str = "", api_data=None) -> dict:
+    product = api_data if api_data is not None else (api_product(extract_product_no(url)) if CAFE24_MODE else None)
     if product is not None:
         # Feed actual API-supplied HTML and text to the original extraction pipeline.
         # Avoid parsing the surrounding navigation, reviews and recommended products.
@@ -1059,105 +1156,177 @@ def build_dataframe(rows: list[dict]) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-def analyze_urls(input_text: str, use_openai: bool, delay_sec: float, max_products: int):
-    urls = [clean_text(x) for x in re.split(r"[\n,]", input_text) if clean_text(x)]
-    if not urls:
-        return pd.DataFrame(columns=DB_COLUMNS), []
+def input_urls(input_text):
+    return list(dict.fromkeys(shop_url(x) for x in re.split(r"[\n,]", input_text) if clean_text(x)))
 
+
+def audit_entry(url, kind, status, message="", count=0, total=None):
+    return {"input_url": url, "type": kind, "detected_total": "" if total is None else total,
+            "collected_products": count, "status": status, "message": message}
+
+
+def analyze_urls(input_text, use_openai, delay_sec, max_products, job):
+    urls = input_urls(input_text)
     audit = []
-    rows = []
-    product_targets = []
-
-    for url in urls:
-        if is_category_url(url):
-            try:
-                cards, total_count = collect_product_cards_from_category(url, max_products=max_products, delay_sec=delay_sec)
-                product_targets.extend(cards)
-                audit.append({
-                    "input_url": url, "type": "category",
-                    "detected_total": total_count if total_count is not None else "",
-                    "collected_products": len(cards),
-                    "status": "ok" if cards or total_count == 0 else "empty",
-                    "message": "" if cards else "수집된 상품이 없습니다.",
-                })
-            except Exception as exc:
-                audit.append({"input_url": url, "type": "category_error",
-                              "detected_total": "", "collected_products": 0,
-                              "status": "error", "message": str(exc)})
-                st.error(f"카테고리 수집 실패: {exc}")
-                if isinstance(exc, CollectionError) and ("인증" in str(exc) or "권한" in str(exc) or "호출 제한" in str(exc)):
-                    break
-        elif is_product_url(url):
-            purl = normalize_product_url(url)
-            product_targets.append({
-                "product_no": extract_product_no(purl),
-                "product_url": purl,
-                "card_name": "",
-                "card_price": "",
-                "card_summary": "",
-            })
-            audit.append({
-                "input_url": url,
-                "type": "product",
-                "detected_total": "",
-                "collected_products": 1, "status": "queued", "message": "",
-            })
-        else:
-            audit.append({"input_url": url, "type": "invalid_url",
-                          "detected_total": "", "collected_products": 0,
-                          "status": "error", "message": "지원하지 않는 미샵 상품/카테고리 URL입니다."})
-
-    dedup_targets = []
-    seen = set()
-    for t in product_targets:
-        pno = clean_text(t.get("product_no"))
-        if not pno or pno in seen:
-            continue
-        seen.add(pno)
-        dedup_targets.append(t)
-
+    job["audit"] = audit
+    job["running"] = True
+    job["complete"] = False
+    rows = job["rows"]
+    targets = {}
     prog = st.progress(0)
     status = st.empty()
-    total = len(dedup_targets)
+    seen_status = st.empty()
+    fatal = False
 
-    for i, t in enumerate(dedup_targets, start=1):
-        status.info(f"{i}/{total} 처리 중: {t.get('product_no')} {t.get('card_name','')[:40]}")
+    # Re-fetch categories when resuming so pagination failures cannot hide products.
+    for idx, url in enumerate(urls, 1):
+        status.info(f"1단계 · 목록 수집 {idx}/{len(urls)}: {url}")
+        if is_category_url(url):
+            try:
+                cards, total_count = collect_product_cards_from_category(
+                    url, max_products, delay_sec, progress=status.info)
+                label = "제한 도달" if len(cards) == max_products and (total_count is None or total_count > len(cards)) else ""
+                audit.append(audit_entry(url, "category", "ok" if cards or total_count == 0 else "empty",
+                                         label or ("" if cards else "수집된 상품이 없습니다."), len(cards), total_count))
+            except Exception as exc:
+                cards = getattr(exc, "partial_cards", [])
+                audit.append(audit_entry(url, "category_error", "error", str(exc), len(cards)))
+                if fatal_collection_error(exc):
+                    fatal = True
+            for t in cards:
+                targets.setdefault(t["product_no"], t)
+        elif is_product_url(url):
+            purl = normalize_product_url(url)
+            targets.setdefault(extract_product_no(purl), {"product_no": extract_product_no(purl), "product_url": purl})
+            audit.append(audit_entry(url, "product", "queued", count=1))
+        else:
+            audit.append(audit_entry(url, "invalid_url", "error", "미샵 상품/카테고리 URL 또는 카테고리 번호를 입력하세요."))
+        if fatal:
+            for remaining in urls[idx:]:
+                audit.append(audit_entry(remaining, "category_pending", "error", "이전 연결 오류로 미수집. 이어서 수집 가능"))
+            break
+
+    # Retain already verified rows even when a subsequent list request fails.
+    retained = job.setdefault("target_cards", {})
+    retained.update(targets)
+    job["targets"] = list(retained)
+    targets = retained
+    total = len(job["targets"])
+    todo = [t for pno, t in targets.items() if pno not in rows]
+    status.info(f"2단계 · 상세정보 수집 준비: {total}개 대상 / {len(rows)}개 저장됨")
+    prog.progress(min(len(rows)/max(total, 1), 1.0))
+    processed = len(rows)
+    batch_enabled = bool(CAFE24_MODE)
+    batch_size = 20 if CAFE24_MODE else 1
+    consecutive_failures = 0
+
+    def save_one(t, data=None):
+        nonlocal processed, consecutive_failures
+        pno = t["product_no"]
         try:
-            row = parse_detail_page(
-                t["product_url"],
-                fallback_name=t.get("card_name", ""),
-                fallback_price=t.get("card_price", ""),
-                fallback_summary=t.get("card_summary", ""),
-            )
+            row = parse_detail_page(t["product_url"], t.get("card_name", ""),
+                                    t.get("card_price", ""), t.get("card_summary", ""), api_data=data)
             if use_openai:
                 row = normalize_with_openai(row)
-            rows.append(row)
-        except Exception as e:
-            audit.append({
-                "input_url": t.get("product_url", ""),
-                "type": "detail_error",
-                "detected_total": "",
-                "collected_products": 0, "status": "error", "message": str(e),
-            })
-            if isinstance(e, CollectionError) and ("인증" in str(e) or "권한" in str(e) or "호출 제한" in str(e)):
-                break
-        prog.progress(i / max(total, 1))
-        if delay_sec > 0:
-            time.sleep(delay_sec)
+            if not row["product_name"] or str(row["product_no"]) != pno:
+                raise CollectionError("상품 상세 정보 검증 실패")
+            # Checkpoint each validated row, not merely at the end of the run.
+            rows[pno] = row
+            consecutive_failures = 0
+            return True
+        except Exception as exc:
+            audit.append(audit_entry(t["product_url"], "detail_error", "error", str(exc)))
+            consecutive_failures += 1
+            return not fatal_collection_error(exc) and consecutive_failures < 3
+        finally:
+            processed += 1
+            prog.progress(min(processed / max(total, 1), 1.0))
+            seen_status.caption(f"저장 {len(rows)}개 · 처리 {processed}/{total} · 오류 {sum(a['status']=='error' for a in audit)}건")
 
-    df = build_dataframe(rows)
-    errors = sum(a.get("status") == "error" for a in audit)
-    if df.empty:
-        status.error("DB가 생성되지 않았습니다. 수집 감사 로그에서 실패 원인을 확인하세요.")
-    elif errors or len(df) != total:
-        status.warning(f"일부 완료: {len(df)}개 DB 생성 / 대상 {total}개 / 오류 {errors}건")
-    else:
+    if not fatal:
+        for start in range(0, len(todo), batch_size):
+            part = todo[start:start+batch_size]
+            data = {}
+            status.info(f"2단계 · {processed}/{total} 완료 · 다음 {len(part)}개 상품 상세 조회 중…")
+            if batch_enabled and len(part) > 1:
+                try:
+                    data = api_product_batch([t["product_no"] for t in part])
+                    audit.append(audit_entry(part[0]["product_url"], "batch", "ok",
+                        f"묶음 상세 {len(data)}/{len(part)}개; 부족한 정보는 개별 조회", len(data)))
+                    if not data:
+                        batch_enabled = False
+                except Exception as exc:
+                    if isinstance(exc, CollectionError) and ("인증" in str(exc) or "호출 제한" in str(exc) or "연결 실패" in str(exc)):
+                        audit.append(audit_entry(part[0]["product_url"], "batch_error", "error", str(exc)))
+                        fatal = True
+                        break
+                    # Some API versions do not support embed with product list.
+                    audit.append(audit_entry(part[0]["product_url"], "batch_fallback", "info", str(exc)))
+                    batch_enabled = False
+                time.sleep(max(delay_sec, 0.2))
+            # Save full batch responses first. Query only missing/partial detail records.
+            pending = []
+            for t in part:
+                pno = t["product_no"]
+                if pno in data:
+                    status.info(f"2단계 · 상세 파싱 {processed+1}/{total}: {pno} {t.get('card_name','')[:45]}")
+                    if not save_one(t, data[pno]):
+                        fatal = True
+                        break
+                else:
+                    pending.append(t)
+            if fatal:
+                break
+
+            if CAFE24_MODE and pending:
+                # A small bounded pool speeds up legacy API versions without flooding Cafe24.
+                for group_start in range(0, len(pending), 4):
+                    group = pending[group_start:group_start+4]
+                    status.info(f"2단계 · {processed}/{total} 완료 · 개별 상세 {len(group)}개 보완 중…")
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        futures = {pool.submit(api_product, t["product_no"]): t for t in group}
+                        for future in as_completed(futures):
+                            t = futures[future]
+                            try:
+                                product = future.result()
+                            except Exception as exc:
+                                audit.append(audit_entry(t["product_url"], "detail_error", "error", str(exc)))
+                                processed += 1
+                                consecutive_failures += 1
+                                prog.progress(min(processed/max(total, 1), 1.0))
+                                if fatal_collection_error(exc) or consecutive_failures >= 3:
+                                    fatal = True
+                                continue
+                            if not save_one(t, product):
+                                fatal = True
+                    if fatal:
+                        break
+                    time.sleep(max(delay_sec, 0.2))
+            elif pending:
+                for t in pending:
+                    if not save_one(t):
+                        fatal = True
+                        break
+                    time.sleep(delay_sec)
+            if fatal:
+                break
+
+    df = build_dataframe([rows[p] for p in job["targets"] if p in rows])
+    errors = sum(a["status"] == "error" for a in audit)
+    job["running"] = False
+    job["complete"] = bool(total and len(df) == total and not errors and not any(a["status"]=="empty" for a in audit))
+    if job["complete"]:
+        prog.progress(1.0)
         status.success(f"완료: {len(df)}개 상품 DB 생성")
+    elif df.empty:
+        status.error("DB가 생성되지 않았습니다. 아래 수집 감사 로그를 확인하세요.")
+    else:
+        status.warning(f"일부 완료: {len(df)}/{total}개 저장 · 오류 {errors}건. 이어서 수집할 수 있습니다.")
     return df, audit
 
 
 st.title("미샵 상품 DB 생성기")
-st.caption("상품 URL 또는 카테고리 URL을 넣으면 미야언니용 DB CSV를 생성합니다. 실측 표(어깨/가슴/소매/총장) 파싱을 우선 시도합니다.")
+st.caption("상품 URL, 카테고리 URL 또는 카테고리 번호를 입력하세요. 수집된 상품을 저장하고 누락된 상세정보를 자동 보완합니다. (개선판 2026.12.28)")
 
 with st.sidebar:
     st.subheader("설정")
@@ -1172,9 +1341,9 @@ with st.sidebar:
             st.caption("영구 설정은 Streamlit 앱 Secrets에 등록하세요. 인증정보는 GitHub에 저장하지 않습니다.")
             st.code('[cafe24]\nmall_id = "miyawa"\nclient_id = "기존 앱 Client ID"\nfront_api_key = "Front API Key"', language="toml")
     use_openai = st.toggle("OpenAI로 속성 정규화", value=False)
-    max_products = st.number_input("카테고리 최대 수집 상품 수", min_value=1, max_value=2000, value=500, step=50)
+    max_products = st.number_input("카테고리 최대 수집 상품 수", min_value=1, max_value=2000, value=500, step=1)
     delay_sec = st.slider("요청 간 딜레이(초)", min_value=0.0, max_value=2.0, value=0.2, step=0.1)
-    st.markdown("- 카테고리에서는 **상품 카드만** 수집합니다.")
+    st.markdown("- 카페24 API로 **묶음 조회 + 누락 상품 보완**을 진행합니다.")
     st.markdown("- 실측은 **HTML 테이블 우선 / 텍스트 보조** 방식으로 추출합니다.")
     st.markdown("- 가슴둘레가 있는 경우 chest 컬럼에는 단면 환산값(둘레÷2)을 저장합니다.")
 
@@ -1191,12 +1360,13 @@ with col2:
     preview_only = st.button("카테고리 상품 URL 미리보기", use_container_width=True)
 
 if preview_only and input_text.strip():
-    urls = [clean_text(x) for x in re.split(r"[\n,]", input_text) if clean_text(x)]
+    urls = input_urls(input_text)
     preview_rows = []
+    preview_status = st.empty()
     for u in urls:
         if is_category_url(u):
             try:
-                cards, total_count = collect_product_cards_from_category(u, max_products=max_products, delay_sec=delay_sec)
+                cards, total_count = collect_product_cards_from_category(u, max_products=max_products, delay_sec=delay_sec, progress=preview_status.info)
                 for c in cards:
                     preview_rows.append({
                         "product_no": c["product_no"],
@@ -1218,38 +1388,53 @@ if preview_only and input_text.strip():
                 "product_name": "",
                 "product_url": normalize_product_url(u),
             })
+    preview_status.empty()
     if preview_rows:
         st.dataframe(pd.DataFrame(preview_rows), use_container_width=True)
 
+# Results stay available across widget reruns and after a stopped collection
+# within this browser session. Refresh/new session starts a new job.
+signature = (tuple(input_urls(input_text)), int(max_products), bool(use_openai), CAFE24_MODE)
+saved_job = st.session_state.get("db_job")
+same_job = bool(saved_job and saved_job.get("signature") == signature)
+resume = bool(st.session_state.pop("db_resume_requested", False))
 if run and input_text.strip():
+    saved_job = {"signature": signature, "rows": {}, "audit": [], "targets": [], "complete": False, "running": False}
+    st.session_state["db_job"] = saved_job
+    same_job = True
+if (run or resume) and input_text.strip() and same_job:
     try:
-        df, audit = analyze_urls(input_text, use_openai, delay_sec, max_products)
-        if df.empty:
-            st.error("최종 DB 행 수: 0 · 빈 DB는 다운로드하지 않습니다.")
-        else:
-            st.success(f"최종 DB 행 수: {len(df)}")
-            st.dataframe(df, use_container_width=True)
-            csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
-            st.download_button(
-                "미야언니 DB CSV 다운로드",
-                data=csv_bytes,
-                file_name="misharp_miya_db.csv",
-                mime="text/csv",
-                use_container_width=True,
-                on_click="ignore",
-            )
+        analyze_urls(input_text, use_openai, delay_sec, int(max_products), saved_job)
+    except Exception as exc:
+        saved_job["running"] = False
+        saved_job["complete"] = False
+        saved_job["audit"].append(audit_entry("", "run_error", "error", str(exc)))
+        st.error(f"수집 중 오류: {exc} · 이미 저장한 상품은 유지됩니다.")
 
-        audit_df = pd.DataFrame(audit)
-        if not audit_df.empty:
-            st.subheader("수집 감사 로그")
-            st.dataframe(audit_df, use_container_width=True)
-            st.download_button(
-                "audit CSV 다운로드",
-                data=audit_df.to_csv(index=False).encode("utf-8-sig"),
-                file_name="misharp_miya_db_audit.csv",
-                mime="text/csv",
-                use_container_width=True,
-                on_click="ignore",
-            )
-    except Exception as e:
-        st.error(f"오류: {e}")
+if same_job:
+    if not saved_job.get("complete"):
+        st.button("누락 상품 이어서 수집", use_container_width=True,
+                  on_click=lambda: st.session_state.update(db_resume_requested=True))
+    df = build_dataframe([saved_job["rows"][p] for p in saved_job["targets"] if p in saved_job["rows"]])
+    audit_df = pd.DataFrame(saved_job["audit"])
+    if not df.empty:
+        if saved_job.get("complete"):
+            st.success(f"최종 DB 행 수: {len(df)}")
+        else:
+            st.warning(f"현재 저장된 DB 행 수: {len(df)} · 부분 수집 결과")
+        st.dataframe(df, use_container_width=True)
+        st.download_button(
+            "미야언니 DB CSV 다운로드" if saved_job.get("complete") else "현재까지 수집한 DB CSV 다운로드",
+            data=df.to_csv(index=False).encode("utf-8-sig"),
+            file_name="misharp_miya_db.csv" if saved_job.get("complete") else "misharp_miya_db_partial.csv",
+            mime="text/csv", use_container_width=True, on_click="ignore")
+    elif saved_job.get("audit"):
+        st.error("DB 행 수: 0 · 빈 DB는 다운로드하지 않습니다.")
+    if not audit_df.empty:
+        st.subheader("수집 감사 로그")
+        st.dataframe(audit_df, use_container_width=True)
+        st.download_button("audit CSV 다운로드", data=audit_df.to_csv(index=False).encode("utf-8-sig"),
+                           file_name="misharp_miya_db_audit.csv", mime="text/csv",
+                           use_container_width=True, on_click="ignore")
+elif saved_job:
+    st.caption("입력이나 수집 설정이 변경되었습니다. 새 작업을 시작하세요. 이전 입력으로 돌아가면 기존 결과를 확인할 수 있습니다.")
