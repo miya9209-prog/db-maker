@@ -4,8 +4,6 @@ import json
 import time
 import html
 import base64
-import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 
@@ -75,17 +73,24 @@ def fatal_collection_error(exc):
     )
 
 
-_http_local = threading.local()
+# Sequential requests avoid exhausting the shared Cafe24 app quota.
+_http_session = requests.Session()
+_api_last_request = 0.0
+_api_min_interval = 1.0
+_api_progress = None
 
 
-def api_http():
-    # A connection pool per thread avoids a new TLS handshake for every product.
-    if not hasattr(_http_local, "session"):
-        _http_local.session = requests.Session()
-    return _http_local.session
+def api_wait(seconds, reason):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        remain = end - time.monotonic()
+        if _api_progress and seconds >= 5:
+            _api_progress(f"{reason} · 약 {int(remain)+1}초 후 자동 재시도")
+        time.sleep(min(1.0, max(remain, 0)))
 
 
 def cafe24_api_get(path: str, params: dict) -> dict:
+    global _api_last_request
     if not CAFE24_MODE:
         raise CollectionError("카페24 API 인증정보가 설정되지 않았습니다.")
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", CAFE24_MALL_ID):
@@ -103,20 +108,25 @@ def cafe24_api_get(path: str, params: dict) -> dict:
     if CAFE24_API_VERSION:
         headers["X-Cafe24-Api-Version"] = CAFE24_API_VERSION
 
-    for attempt in range(3):
+    for attempt in range(4):
+        gap = _api_min_interval - (time.monotonic() - _api_last_request)
+        if gap > 0:
+            time.sleep(gap)
         try:
-            response = api_http().get(api_url + path, params={"shop_no": 1, **params},
-                                    headers=headers, timeout=(5, 15), allow_redirects=False)
+            _api_last_request = time.monotonic()
+            response = _http_session.get(api_url + path, params={"shop_no": 1, **params},
+                                    headers=headers, timeout=(5, 20), allow_redirects=False)
         except requests.RequestException:
             raise CollectionError("카페24 API 연결 실패: 네트워크 또는 서버 상태를 확인하세요.") from None
-        if response.status_code == 429 and attempt < 2:
+        if response.status_code == 429:
             try:
-                wait = float(response.headers.get("Retry-After", 2 ** (attempt + 1)))
+                wait = float(response.headers.get("Retry-After", 2 ** (attempt+2)))
             except (ValueError, TypeError):
-                wait = 2 ** (attempt + 1)
-            if wait > 20:
-                raise CollectionError("카페24 API 호출 제한(429): 서버가 긴 대기를 요청했습니다. 잠시 후 이어서 수집하세요.")
-            time.sleep(max(1, wait))
+                wait = 2 ** (attempt+2)
+            # Respect the server's retry interval; never retry earlier.
+            if wait > 120 or attempt == 3:
+                raise CollectionError(f"카페24 API 호출 제한(429): 서버 재시도 대기 {int(wait)}초. 시간이 지나면 누락 상품 이어서 수집을 누르세요.")
+            api_wait(max(3, wait + 1), "카페24 API 호출 제한")
             continue
         if response.status_code == 401:
             raise CollectionError("카페24 API 인증 실패(401): Client ID / Front API Key 또는 Access Token을 확인하세요.")
@@ -273,16 +283,30 @@ def api_product_batch(product_nos):
         pno = str(item.get("product_no", ""))
         if pno not in wanted:
             continue
-        # Do not treat a thin product card as the full detailed record.
-        if not any(item.get(k) for k in ("description", "mobile_description")):
-            continue
-        if "options" not in item and item.get("has_option") not in ("F", False):
-            continue
         try:
             found[pno] = validate_api_product(item, pno)
         except CollectionError:
             continue
     return found
+
+
+# These are all API source fields consumed by the existing DB parser.
+DETAIL_INPUT_FIELDS = ("product_name", "summary_description", "simple_description",
+                       "description", "mobile_description", "options", "display")
+
+
+def detail_projection(item):
+    return tuple(item.get(k) or "" for k in DETAIL_INPUT_FIELDS) + (api_price(item),)
+
+
+def batch_profile(item):
+    return frozenset(k for k in DETAIL_INPUT_FIELDS if k in item)
+
+
+def equivalent_bulk(bulk, individual):
+    # Only use list records after proving that the installed API version returns
+    # identical detail inputs for the same product in both endpoint types.
+    return detail_projection(bulk) == detail_projection(individual)
 
 
 def get_client():
@@ -1166,6 +1190,8 @@ def audit_entry(url, kind, status, message="", count=0, total=None):
 
 
 def analyze_urls(input_text, use_openai, delay_sec, max_products, job):
+    global _api_min_interval, _api_progress
+    _api_min_interval = max(1.0, float(delay_sec))
     urls = input_urls(input_text)
     audit = []
     job["audit"] = audit
@@ -1175,6 +1201,7 @@ def analyze_urls(input_text, use_openai, delay_sec, max_products, job):
     targets = {}
     prog = st.progress(0)
     status = st.empty()
+    _api_progress = status.info
     seen_status = st.empty()
     fatal = False
 
@@ -1217,6 +1244,7 @@ def analyze_urls(input_text, use_openai, delay_sec, max_products, job):
     prog.progress(min(len(rows)/max(total, 1), 1.0))
     processed = len(rows)
     batch_enabled = bool(CAFE24_MODE)
+    verified_profile = None
     batch_size = 20 if CAFE24_MODE else 1
     consecutive_failures = 0
 
@@ -1251,10 +1279,31 @@ def analyze_urls(input_text, use_openai, delay_sec, max_products, job):
             if batch_enabled and len(part) > 1:
                 try:
                     data = api_product_batch([t["product_no"] for t in part])
-                    audit.append(audit_entry(part[0]["product_url"], "batch", "ok",
-                        f"묶음 상세 {len(data)}/{len(part)}개; 부족한 정보는 개별 조회", len(data)))
-                    if not data:
+                    if data and verified_profile is None:
+                        probe_id = next(iter(data))
+                        probe = api_product(probe_id)
+                        if equivalent_bulk(data[probe_id], probe):
+                            verified_profile = batch_profile(probe)
+                            audit.append(audit_entry(part[0]["product_url"], "batch_check", "ok",
+                                "묶음/개별 응답 상세 필드 및 가격 일치 확인"))
+                        else:
+                            different = [k for k in DETAIL_INPUT_FIELDS if (data[probe_id].get(k) or "") != (probe.get(k) or "")]
+                            if api_price(data[probe_id]) != api_price(probe):
+                                different.append("price")
+                            audit.append(audit_entry(part[0]["product_url"], "batch_check", "info",
+                                "개별 조회로 전환: " + ", ".join(different)))
+                            batch_enabled = False
+                        if not batch_enabled:
+                            data = {probe_id: probe}
+                        else:
+                            data = {k:v for k,v in data.items() if verified_profile.issubset(batch_profile(v))}
+                            data[probe_id] = probe
+                    elif data:
+                        data = {k:v for k,v in data.items() if verified_profile.issubset(batch_profile(v))}
+                    else:
                         batch_enabled = False
+                    audit.append(audit_entry(part[0]["product_url"], "batch", "ok",
+                        f"검증된 묶음 상세 {len(data)}/{len(part)}개; 누락은 개별 조회", len(data)))
                 except Exception as exc:
                     if isinstance(exc, CollectionError) and ("인증" in str(exc) or "호출 제한" in str(exc) or "연결 실패" in str(exc)):
                         audit.append(audit_entry(part[0]["product_url"], "batch_error", "error", str(exc)))
@@ -1278,41 +1327,19 @@ def analyze_urls(input_text, use_openai, delay_sec, max_products, job):
             if fatal:
                 break
 
-            if CAFE24_MODE and pending:
-                # A small bounded pool speeds up legacy API versions without flooding Cafe24.
-                for group_start in range(0, len(pending), 4):
-                    group = pending[group_start:group_start+4]
-                    status.info(f"2단계 · {processed}/{total} 완료 · 개별 상세 {len(group)}개 보완 중…")
-                    with ThreadPoolExecutor(max_workers=4) as pool:
-                        futures = {pool.submit(api_product, t["product_no"]): t for t in group}
-                        for future in as_completed(futures):
-                            t = futures[future]
-                            try:
-                                product = future.result()
-                            except Exception as exc:
-                                audit.append(audit_entry(t["product_url"], "detail_error", "error", str(exc)))
-                                processed += 1
-                                consecutive_failures += 1
-                                prog.progress(min(processed/max(total, 1), 1.0))
-                                if fatal_collection_error(exc) or consecutive_failures >= 3:
-                                    fatal = True
-                                continue
-                            if not save_one(t, product):
-                                fatal = True
-                    if fatal:
-                        break
-                    time.sleep(max(delay_sec, 0.2))
-            elif pending:
-                for t in pending:
-                    if not save_one(t):
-                        fatal = True
-                        break
+            for t in pending:
+                status.info(f"2단계 · {processed}/{total} 완료 · 상품 {t['product_no']} 상세 조회 중…")
+                if not save_one(t):
+                    fatal = True
+                    break
+                if not CAFE24_MODE and delay_sec:
                     time.sleep(delay_sec)
             if fatal:
                 break
 
     df = build_dataframe([rows[p] for p in job["targets"] if p in rows])
     errors = sum(a["status"] == "error" for a in audit)
+    _api_progress = None
     job["running"] = False
     job["complete"] = bool(total and len(df) == total and not errors and not any(a["status"]=="empty" for a in audit))
     if job["complete"]:
@@ -1326,7 +1353,7 @@ def analyze_urls(input_text, use_openai, delay_sec, max_products, job):
 
 
 st.title("미샵 상품 DB 생성기")
-st.caption("상품 URL, 카테고리 URL 또는 카테고리 번호를 입력하세요. 수집된 상품을 저장하고 누락된 상세정보를 자동 보완합니다. (개선판 2026.12.28)")
+st.caption("상품 URL, 카테고리 URL 또는 카테고리 번호를 입력하세요. 수집된 상품을 저장하고 누락된 상세정보를 자동 보완합니다. (개선판 2026.12.28 v2)")
 
 with st.sidebar:
     st.subheader("설정")
@@ -1343,7 +1370,8 @@ with st.sidebar:
     use_openai = st.toggle("OpenAI로 속성 정규화", value=False)
     max_products = st.number_input("카테고리 최대 수집 상품 수", min_value=1, max_value=2000, value=500, step=1)
     delay_sec = st.slider("요청 간 딜레이(초)", min_value=0.0, max_value=2.0, value=0.2, step=0.1)
-    st.markdown("- 카페24 API로 **묶음 조회 + 누락 상품 보완**을 진행합니다.")
+    st.markdown("- 카페24 API로 **검증된 묶음 조회 + 누락 상품 보완**을 진행합니다.")
+    st.caption("API 요청은 초당 최대 1회로 제한하고, 429 발생 시 서버의 대기시간을 따릅니다.")
     st.markdown("- 실측은 **HTML 테이블 우선 / 텍스트 보조** 방식으로 추출합니다.")
     st.markdown("- 가슴둘레가 있는 경우 chest 컬럼에는 단면 환산값(둘레÷2)을 저장합니다.")
 
@@ -1406,6 +1434,7 @@ if (run or resume) and input_text.strip() and same_job:
     try:
         analyze_urls(input_text, use_openai, delay_sec, int(max_products), saved_job)
     except Exception as exc:
+        _api_progress = None
         saved_job["running"] = False
         saved_job["complete"] = False
         saved_job["audit"].append(audit_entry("", "run_error", "error", str(exc)))
